@@ -1,0 +1,277 @@
+diff --git a/app/src/main/java/com/hyperxr/openxr/HandBridgeService.kt b/app/src/main/java/com/hyperxr/openxr/HandBridgeService.kt
+index feb7192..5e7ee35 100644
+--- a/app/src/main/java/com/hyperxr/openxr/HandBridgeService.kt
++++ b/app/src/main/java/com/hyperxr/openxr/HandBridgeService.kt
+@@ -235,7 +235,12 @@ class HandBridgeService : Service() {
+         }
+         val byName = pads.firstOrNull { (if (hand == 0) "(L)" else "(R)") in it.name }
+         val pad = byName ?: (if (pads.size >= 2) pads.getOrNull(hand) else pads.firstOrNull()) ?: return
+-        val vib: android.os.Vibrator = if (Build.VERSION.SDK_INT >= 31) pad.vibratorManager.defaultVibrator else pad.vibrator
++        val vib: android.os.Vibrator = if (Build.VERSION.SDK_INT >= 31) {
++            // one gamepad for both hands: its left motor is the left controller, its right motor the right one
++            val motors = pad.vibratorManager.vibratorIds
++            if (pads.size == 1 && motors.size >= 2) pad.vibratorManager.getVibrator(motors[hand])
++            else pad.vibratorManager.defaultVibrator
++        } else pad.vibrator
+         if (!vib.hasVibrator()) return
+         if (amplitude <= 0f || ms <= 0L) { vib.cancel(); return }
+         val a = if (vib.hasAmplitudeControl()) (amplitude * 255).toInt().coerceIn(1, 255) else android.os.VibrationEffect.DEFAULT_AMPLITUDE
+diff --git a/app/src/main/java/com/hyperxr/openxr/PadMotion.java b/app/src/main/java/com/hyperxr/openxr/PadMotion.java
+new file mode 100644
+index 0000000..f5e3c9f
+--- /dev/null
++++ b/app/src/main/java/com/hyperxr/openxr/PadMotion.java
+@@ -0,0 +1,93 @@
++package com.hyperxr.openxr;
++
++import android.hardware.Sensor;
++import android.hardware.SensorEvent;
++import android.hardware.SensorEventListener;
++import android.hardware.SensorManager;
++import android.view.InputDevice;
++
++import java.nio.ByteBuffer;
++
++/**
++ * Orientation of a gamepad from its own gyroscope, leaning toward gravity so tilt does not drift.
++ * Written into the runtime's input block: quaternion x, y, z, w @40, valid flag @56.
++ * Axes of hid-playstation / hid-nintendo pads lying flat: x right, y up, z toward the player.
++ */
++final class PadMotion implements SensorEventListener {
++    private final ByteBuffer out;
++    private SensorManager sensors;
++    private int device = -1;
++    private long last;
++    private final float[] gravity = new float[3];
++    private float qx, qy, qz, qw = 1f;
++    private float yawZero;
++
++    PadMotion(ByteBuffer out) { this.out = out; }
++
++    synchronized void watch(InputDevice d) {
++        if (d.getId() == device) return;
++        SensorManager m = d.getSensorManager();
++        Sensor gyro = m.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
++        if (gyro == null) return;
++        stop();
++        sensors = m;
++        device = d.getId();
++        m.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME);
++        Sensor accel = m.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
++        if (accel != null) m.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME);
++    }
++
++    synchronized void stop() {
++        if (sensors != null) sensors.unregisterListener(this);
++        sensors = null;
++        device = -1;
++        last = 0;
++        out.putInt(56, 0);
++    }
++
++    synchronized void recenter() {
++        yawZero = heading();
++    }
++
++    private float heading() {
++        return (float) Math.atan2(2f * (qx * qz + qw * qy), 1f - 2f * (qx * qx + qy * qy));
++    }
++
++    @Override public synchronized void onSensorChanged(SensorEvent e) {
++        if (e.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
++            System.arraycopy(e.values, 0, gravity, 0, 3);
++            return;
++        }
++        float dt = last == 0 ? 0f : Math.min((e.timestamp - last) * 1e-9f, 0.05f);
++        last = e.timestamp;
++        float wx = e.values[0], wy = e.values[1], wz = e.values[2];
++        float n = (float) Math.sqrt(gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]);
++        if (n > 8.8f && n < 10.8f) {
++            float ux = 2 * (qx * qy + qz * qw), uy = 1 - 2 * (qx * qx + qz * qz), uz = 2 * (qy * qz - qx * qw);
++            float ax = gravity[0] / n, ay = gravity[1] / n, az = gravity[2] / n;
++            wx += (ay * uz - az * uy) * 0.6f;
++            wy += (az * ux - ax * uz) * 0.6f;
++            wz += (ax * uy - ay * ux) * 0.6f;
++        }
++        float w = (float) Math.sqrt(wx * wx + wy * wy + wz * wz);
++        if (w > 1e-6f && dt > 0f) {
++            float s = (float) Math.sin(w * dt / 2) / w, c = (float) Math.cos(w * dt / 2);
++            float x = wx * s, y = wy * s, z = wz * s;
++            float nx = qw * x + qx * c + qy * z - qz * y;
++            float ny = qw * y - qx * z + qy * c + qz * x;
++            float nz = qw * z + qx * y - qy * x + qz * c;
++            float nw = qw * c - qx * x - qy * y - qz * z;
++            float m = (float) Math.sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
++            qx = nx / m; qy = ny / m; qz = nz / m; qw = nw / m;
++        }
++        // Remove the heading chosen as "forward".
++        float c = (float) Math.cos(-yawZero / 2), s = (float) Math.sin(-yawZero / 2);
++        out.putFloat(40, c * qx + s * qz);
++        out.putFloat(44, c * qy + s * qw);
++        out.putFloat(48, c * qz - s * qx);
++        out.putFloat(52, c * qw - s * qy);
++        out.putInt(56, 1);
++    }
++
++    @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
++}
+diff --git a/app/src/main/java/com/hyperxr/openxr/RuntimeSurface.java b/app/src/main/java/com/hyperxr/openxr/RuntimeSurface.java
+index 1d20b21..0385683 100644
+--- a/app/src/main/java/com/hyperxr/openxr/RuntimeSurface.java
++++ b/app/src/main/java/com/hyperxr/openxr/RuntimeSurface.java
+@@ -40,6 +40,10 @@ public final class RuntimeSurface implements SurfaceHolder.Callback {
+         int bit = 0;
+         int code = e.getKeyCode();
+         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
++        watchPad(e.getDevice());
++        // Both sticks pressed together: "this is forward" for the gamepad's gyroscope.
++        if (down && (code == KeyEvent.KEYCODE_BUTTON_THUMBL && (buttons & BTN_THUMB_R) != 0
++                || code == KeyEvent.KEYCODE_BUTTON_THUMBR && (buttons & BTN_THUMB_L) != 0)) PAD.recenter();
+         switch (code) {
+             case KeyEvent.KEYCODE_BUTTON_A: bit = BTN_A; break;
+             case KeyEvent.KEYCODE_BUTTON_B: bit = BTN_B; break;
+@@ -61,6 +65,14 @@ public final class RuntimeSurface implements SurfaceHolder.Callback {
+         return true;
+     }
+ 
++    private static int hatBits;
++    private static final PadMotion PAD = new PadMotion(INPUT);
++
++    /** Android 12+: the gamepad's own gyroscope and accelerometer (DualSense, DualShock 4, Pro). */
++    static void watchPad(InputDevice d) {
++        if (android.os.Build.VERSION.SDK_INT >= 31 && d != null) PAD.watch(d);
++    }
++
+     private static float dead(float v) { return Math.abs(v) < 0.12f ? 0f : v; }
+ 
+     /** Records sticks and analog triggers. A lone right Joy-Con drives the right stick. */
+@@ -77,6 +89,15 @@ public final class RuntimeSurface implements SurfaceHolder.Callback {
+             INPUT.putFloat(12, dead(e.getAxisValue(MotionEvent.AXIS_Z)));
+             INPUT.putFloat(16, -dead(e.getAxisValue(MotionEvent.AXIS_RZ)));
+         }
++        // D-pad as the left controller's X / Y: on Touch those belong to the left hand.
++        float hat = e.getAxisValue(MotionEvent.AXIS_HAT_Y);
++        int pressed = hat > 0.5f ? BTN_X : hat < -0.5f ? BTN_Y : 0;
++        if (pressed != hatBits) {
++            buttons = (buttons & ~hatBits) | pressed;
++            hatBits = pressed;
++            INPUT.putInt(0, buttons);
++        }
++        watchPad(d);
+         float lt = Math.max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE));
+         float rt = Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS));
+         if (lt > 0f || INPUT.getFloat(20) > 0f) INPUT.putFloat(20, lt);
+@@ -204,6 +225,7 @@ public final class RuntimeSurface implements SurfaceHolder.Callback {
+     }
+ 
+     public void destroy() {
++        PAD.stop();
+         activity.runOnUiThread(new Runnable() {
+             @Override public void run() {
+                 if (originalCallback != null) { activity.getWindow().setCallback(originalCallback); originalCallback = null; }
+diff --git a/native/openxr-runtime/src/hx_runtime.h b/native/openxr-runtime/src/hx_runtime.h
+index 5d33d43..1091ee8 100644
+--- a/native/openxr-runtime/src/hx_runtime.h
++++ b/native/openxr-runtime/src/hx_runtime.h
+@@ -104,6 +104,8 @@ struct HxInput {
+     float trigger[2];
+     float squeeze[2];
+     int touch;            // screen touched
++    float padQ[4];        // gamepad orientation (x, y, z, w) from its own gyroscope
++    int hasPad;           // padQ is valid
+ };
+ 
+ struct HxSwapchainGfx;  // platform swapchain data
+diff --git a/native/openxr-runtime/src/platform_android.cpp b/native/openxr-runtime/src/platform_android.cpp
+index 623d5e0..2940731 100644
+--- a/native/openxr-runtime/src/platform_android.cpp
++++ b/native/openxr-runtime/src/platform_android.cpp
+@@ -646,6 +646,8 @@ void readInput(HxInput* out) {
+     out->trigger[0] = f32(20); out->trigger[1] = f32(24);
+     out->squeeze[0] = f32(28); out->squeeze[1] = f32(32);
+     out->touch = i32(36);
++    for (int i = 0; i < 4; i++) out->padQ[i] = f32(40 + i * 4);
++    out->hasPad = i32(56);
+ }
+ 
+ void recenter() { pthread_mutex_lock(&gTrackLock); gRecenter = true; pthread_mutex_unlock(&gTrackLock); }
+diff --git a/native/openxr-runtime/src/runtime.cpp b/native/openxr-runtime/src/runtime.cpp
+index 55de0e2..b5f8465 100644
+--- a/native/openxr-runtime/src/runtime.cpp
++++ b/native/openxr-runtime/src/runtime.cpp
+@@ -411,7 +411,16 @@ bool handPose(Session* s, int side, int kind, XrTime time, XrPosef* out) {
+ // Profiles the app may have suggested bindings for, in order of preference. Every one is driven
+ // by the same physical input (gamepad / Joy-Cons + screen touch).
+ const char* const kProfiles[] = {
++    // Quest 3 (Touch Plus) and Quest Pro, by both their extension and OpenXR 1.1 names. A game that
++    // only suggests one of these would otherwise get no controller input at all.
++    "/interaction_profiles/meta/touch_controller_plus",
++    "/interaction_profiles/meta/touch_plus_controller",
++    "/interaction_profiles/facebook/touch_controller_pro",
++    "/interaction_profiles/meta/touch_pro_controller",
+     "/interaction_profiles/oculus/touch_controller",
++    "/interaction_profiles/meta/touch_controller_quest_2",
++    "/interaction_profiles/meta/touch_controller_quest_1_rift_s",
++    "/interaction_profiles/meta/touch_controller_rift_cv1",
+     "/interaction_profiles/khr/simple_controller",
+     // the hands themselves (XR_EXT_hand_interaction): pinch, aim, grasp and poke from hand tracking
+     "/interaction_profiles/ext/hand_interaction_ext",
+@@ -464,7 +473,12 @@ SrcKind evalSource(const char* path, bool simple, const HxInput& in, int* handOu
+     if (strcmp(id, "trigger") == 0) {
+         if (!*comp || strcmp(comp, "value") == 0) { v[0] = trig; return SRC_FLOAT; }
+         if (strcmp(comp, "click") == 0) { v[0] = trig > 0.5f ? 1.f : 0.f; return SRC_BOOL; }
+-        if (strcmp(comp, "touch") == 0) { v[0] = trig > 0.05f ? 1.f : 0.f; return SRC_BOOL; }
++        if (strcmp(comp, "touch") == 0 || strcmp(comp, "proximity_fb") == 0 || strcmp(comp, "proximity_meta") == 0) {
++            v[0] = trig > 0.05f ? 1.f : 0.f;
++            return SRC_BOOL;
++        }
++        if (strcmp(comp, "force") == 0 || strcmp(comp, "curl_fb") == 0 || strcmp(comp, "curl_meta") == 0 ||
++            strcmp(comp, "slide_fb") == 0 || strcmp(comp, "slide_meta") == 0) { v[0] = trig; return SRC_FLOAT; }
+         return SRC_NONE;
+     }
+     if (strcmp(id, "squeeze") == 0) {
+@@ -482,6 +496,13 @@ SrcKind evalSource(const char* path, bool simple, const HxInput& in, int* handOu
+         if (strcmp(comp, "touch") == 0) { v[0] = ((in.buttons & thumb) || x * x + y * y > 0.01f) ? 1.f : 0.f; return SRC_BOOL; }
+         return SRC_NONE;
+     }
++    if (strcmp(id, "thumb_fb") == 0 || strcmp(id, "thumb_meta") == 0) {
++        // thumb near the stick or a button
++        float x = in.stick[h][0], y = in.stick[h][1];
++        uint32_t near = h == 0 ? (HX_BTN_X | HX_BTN_Y | HX_BTN_THUMB_L) : (HX_BTN_A | HX_BTN_B | HX_BTN_THUMB_R);
++        v[0] = ((in.buttons & near) || x * x + y * y > 0.01f) ? 1.f : 0.f;
++        return SRC_BOOL;
++    }
+     if (strcmp(comp, "click") != 0 && strcmp(comp, "touch") != 0) return SRC_NONE;
+     if (h == 1 && strcmp(id, "a") == 0) return btn(HX_BTN_A);
+     if (h == 1 && strcmp(id, "b") == 0) return btn(HX_BTN_B);
+@@ -582,8 +603,18 @@ bool controllerPose(Session* s, int hand, XrTime time, XrPosef* out) {
+     if (!hxp::headPose(time, s->instance->cfg, &head)) return false;
+     XrQuaternionf yaw = hx::yawOnly(head.orientation);
+     XrVector3f off = {hand == 0 ? -0.17f : 0.17f, -0.32f, -0.30f};
+-    out->position = hx::vadd(head.position, hx::qrot(yaw, off));
+-    out->orientation = head.orientation;  // aim follows the gaze: point by looking
++    if (!s->input.hasPad) {
++        out->position = hx::vadd(head.position, hx::qrot(yaw, off));
++        out->orientation = head.orientation;  // aim follows the gaze: point by looking
++        return true;
++    }
++    // One gamepad with a gyroscope is both controllers: the hands sit at its two grips and turn with
++    // it, so pointing, steering and tilting work. Position stays in front of the body (3DoF).
++    XrQuaternionf pad = hx::qnorm({s->input.padQ[0], s->input.padQ[1], s->input.padQ[2], s->input.padQ[3]});
++    XrQuaternionf turned = hx::qnorm(hx::qmul(yaw, pad));
++    XrVector3f centre = hx::vadd(head.position, hx::qrot(yaw, {0.0f, -0.32f, -0.30f}));
++    out->position = hx::vadd(centre, hx::qrot(turned, {off.x, 0.0f, 0.0f}));
++    out->orientation = turned;
+     return true;
+ }
+ 
+@@ -677,6 +708,9 @@ const ExtDesc kExtensions[] = {
+     {XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME, XR_EXT_performance_settings_SPEC_VERSION},
+     {XR_EXT_HAND_TRACKING_EXTENSION_NAME, XR_EXT_hand_tracking_SPEC_VERSION},
+     {XR_EXT_HAND_INTERACTION_EXTENSION_NAME, XR_EXT_hand_interaction_SPEC_VERSION},
++    {"XR_META_touch_controller_plus", 1},
++    {"XR_FB_touch_controller_pro", 1},
++    {"XR_FB_touch_controller_proximity", 1},
+     {XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME, XR_KHR_composition_layer_cylinder_SPEC_VERSION},
+     {XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME, XR_KHR_composition_layer_equirect2_SPEC_VERSION},
+ #ifdef __ANDROID__
